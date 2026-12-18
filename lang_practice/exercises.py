@@ -13,34 +13,56 @@ from .models import ConjugationPattern, Sentence, VocabularyItem
 from .sentence_generator import generate_sentence
 
 
-def normalize_answer(value: str) -> str:
-    """Normalize harmless English-answer variation without weakening meaning."""
+_ENGLISH_CONTRACTIONS = {
+    "i'm": "i am",
+    "you're": "you are",
+    "we're": "we are",
+    "they're": "they are",
+    "can't": "cannot",
+    "don't": "do not",
+    "doesn't": "does not",
+    "isn't": "is not",
+    "it's": "it is",
+}
+_ENGLISH_ARTICLES = {"a", "an", "the"}
+
+
+def normalize_answer(value: str, *, english: bool = True) -> str:
+    """Normalize harmless answer variation without weakening meaning.
+
+    Case, apostrophe style, punctuation, and spacing are ignored in every
+    language. Expanding contractions and dropping articles are English-only:
+    applied to a target-language answer they would erase real words, such as
+    French *a* in *il a*, and accept an incomplete answer.
+    """
 
     normalized = unicodedata.normalize("NFKC", value).casefold().strip()
     normalized = normalized.replace("’", "'")
-    contractions = {
-        "i'm": "i am",
-        "you're": "you are",
-        "we're": "we are",
-        "they're": "they are",
-        "can't": "cannot",
-        "don't": "do not",
-        "doesn't": "does not",
-        "isn't": "is not",
-        "it's": "it is",
-    }
-    for short, expanded in contractions.items():
-        normalized = normalized.replace(short, expanded)
+    if english:
+        for short, expanded in _ENGLISH_CONTRACTIONS.items():
+            normalized = normalized.replace(short, expanded)
     normalized = re.sub(r"[^\w\s]", " ", normalized)
-    words = [word for word in normalized.split() if word not in {"a", "an", "the"}]
+    words = normalized.split()
+    if english:
+        words = [word for word in words if word not in _ENGLISH_ARTICLES]
     return " ".join(words)
 
 
-def answer_matches(answer: str, expected: str, accepted_answers: Sequence[str] = ()) -> bool:
-    """Compare an answer with canonical and language-pack-approved variants."""
+def answer_matches(
+    answer: str, expected: str, accepted_answers: Sequence[str] = (), *, english: bool = True,
+) -> bool:
+    """Compare an answer with canonical and language-pack-approved variants.
 
-    normalized_answer = normalize_answer(answer)
-    return any(normalized_answer == normalize_answer(option) for option in (expected, *accepted_answers))
+    Pass ``english=False`` when the expected answer is in the target language.
+    """
+
+    normalized_answer = normalize_answer(answer, english=english)
+    if not normalized_answer:
+        return False
+    return any(
+        normalized_answer == normalize_answer(option, english=english)
+        for option in (expected, *accepted_answers)
+    )
 
 
 @dataclass
@@ -275,30 +297,44 @@ class ConjugationExercise:
     current_pattern: ConjugationPattern | None = None
     current_index: int = 0
 
+    _subject_key: tuple[int, int] | None = field(default=None, init=False)
+    _subject: str = field(default="", init=False)
+
+    @property
+    def current_pronoun(self) -> str:
+        if self.current_pattern is None:
+            return ""
+        key = (id(self.current_pattern), self.current_index)
+        if self._subject_key != key:
+            self._subject = self.current_pattern.choose_pronoun(self.current_index)
+            self._subject_key = key
+        return self._subject
+
     def next_prompt(self) -> tuple[str, str]:
         pattern = random_conjugation_pattern()
         self.current_pattern = pattern
         self.current_index = 0
-        return pattern.infinitive, pattern.pronouns[self.current_index]
+        self._subject_key = None
+        return pattern.infinitive, self.current_pronoun
 
     def cycle_prompt(self) -> tuple[str, str]:
         if self.current_pattern is None:
             return self.next_prompt()
         self.current_index = (self.current_index + 1) % len(self.current_pattern.pronouns)
-        return self.current_pattern.infinitive, self.current_pattern.pronouns[self.current_index]
+        return self.current_pattern.infinitive, self.current_pronoun
 
     def previous_prompt(self) -> tuple[str, str]:
         if self.current_pattern is None:
             return self.next_prompt()
         self.current_index = (self.current_index - 1) % len(self.current_pattern.pronouns)
-        return self.current_pattern.infinitive, self.current_pattern.pronouns[self.current_index]
+        return self.current_pattern.infinitive, self.current_pronoun
 
     def check_answer(self, answer: str) -> bool:
         if self.current_pattern is None:
             self.next_prompt()
         assert self.current_pattern is not None
-        expected = self.current_pattern.answers[self.current_index]
-        correct = answer.strip().lower() == expected.lower()
+        accepted = self.current_pattern.accepted_form_answers(self.current_index, self.current_pronoun)
+        correct = answer_matches(answer, accepted[0], accepted[1:], english=False)
         self.state.register_attempt(correct)
         return correct
 

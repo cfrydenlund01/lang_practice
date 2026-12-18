@@ -61,6 +61,7 @@ def test_conjugation_emits_canonical_verb_form_not_display_prompt() -> None:
     exercise = ConjugationExercise(current_pattern=pattern, current_index=4)
     tab = ConjugationTab.__new__(ConjugationTab)
     tab.exercise = exercise
+    tab._sentence = None
     tab._attempt_state = PromptAttemptState()
     tab._on_resolution = captured.append
     tab.phrase_var = _Value("Voi ______ (parlare)")

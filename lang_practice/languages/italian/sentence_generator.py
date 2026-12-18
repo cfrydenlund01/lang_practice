@@ -5,7 +5,7 @@ from __future__ import annotations
 from random import choice
 from typing import Callable, Sequence
 
-from ...models import Sentence, random_sentence_id
+from ...models import ConjugationComplement, Sentence, VocabularyItem, random_sentence_id
 from .data import LANGUAGE_KEY
 
 VOWEL_STARTS = (
@@ -61,6 +61,21 @@ def _indefinite_article_it(gender: str | None, word: str) -> str:
     return "un"
 
 
+_CONTRACTED_ARTICLES = {
+    "a": {"il": "al", "lo": "allo", "la": "alla", "l'": "all'"},
+    "da": {"il": "dal", "lo": "dallo", "la": "dalla", "l'": "dall'"},
+    "di": {"il": "del", "lo": "dello", "la": "della", "l'": "dell'"},
+    "in": {"il": "nel", "lo": "nello", "la": "nella", "l'": "nell'"},
+}
+
+
+def _definite_noun(noun: VocabularyItem, preposition: str = "") -> str:
+    article = _definite_article_it(noun.gender, noun.french)
+    if preposition:
+        article = _CONTRACTED_ARTICLES[preposition][article]
+    return _format_article(article, noun.french)
+
+
 def _english_indef_article(word: str) -> str:
     return "an" if word.lower().startswith(("a", "e", "i", "o", "u")) else "a"
 
@@ -76,8 +91,7 @@ def _choose_noun(category: str | None = None):
 
 def _sentence_io_vedo(category: str | None = None) -> Sentence:
     noun = _choose_noun(category)
-    article = _definite_article_it(noun.gender, noun.french)
-    italian = f"Vedo {_format_article(article, noun.french)}."
+    italian = f"Vedo {_definite_noun(noun)}."
     english = f"I see the {noun.english}."
     return Sentence(random_sentence_id("see"), italian, english, ("sentence_practice", "generated"), LANGUAGE_KEY)
 
@@ -130,10 +144,74 @@ def _sentence_cibo_casa(category: str | None = None) -> Sentence:
 
 def _sentence_mi_piace(category: str | None = None) -> Sentence:
     noun = _choose_noun(category)
-    article = _definite_article_it(noun.gender, noun.french)
-    italian = f"Mi piace {_format_article(article, noun.french)}."
+    italian = f"Mi piace {_definite_noun(noun)}."
     english = f"I like the {noun.english}."
     return Sentence(random_sentence_id("like"), italian, english, ("sentence_practice", "generated"), LANGUAGE_KEY)
+
+
+_LOCATIONS = {
+    "casa", "appartamento", "stanza", "cucina", "bagno", "stazione", "aeroporto",
+    "albergo", "piazza", "museo", "farmacia", "ospedale", "scuola", "ufficio",
+}
+_MEALS = {"colazione", "pranzo", "cena"}
+_FARE_TRANSLATIONS = {
+    "colazione": ("have", "breakfast"),
+    "pranzo": ("have", "lunch"),
+    "cena": ("have", "dinner"),
+    "conto": ("prepare", "the bill"),
+    "lavoro": ("do", "the work"),
+    "prenotazione": ("make", "the reservation"),
+    "riunione": ("hold", "the meeting"),
+}
+_MODAL_TRANSLATIONS = {"potere": ("can", ""), "volere": ("want", "to "), "dovere": ("must", "")}
+_INFINITIVE_COMPLEMENTS = {"parlare", "mangiare", "bere", "andare", "venire"}
+
+# Some verbs can take any noun. Others need a place, a drink, or another specific complement.
+_NOUN_COMPLEMENTS = {
+    "parlare": ("di", "speak", "about the", None),
+    "mangiare": ("", "eat", "the", {"pane", "formaggio", "mela", "pesce"}),
+    "dormire": ("in", "sleep", "in the", _LOCATIONS),
+    "capire": ("", "understand", "the", {"lingua", "persona", "amico", "amica", "insegnante", "bambino", "bambina"}),
+    "avere": ("", "have", "the", None),
+    "essere": ("in", "be", "in the", _LOCATIONS),
+    "andare": ("a", "go", "to the", _LOCATIONS),
+    "venire": ("da", "come", "from the", _LOCATIONS),
+    "prendere": ("", "take", "the", {"treno", "biglietto", "valigia", "mappa", "chiave", "libro", "caffe", "te"}),
+    "bere": ("", "drink", "the", {"acqua", "vino", "caffe", "te"}),
+    "uscire": ("da", "leave", "the", _LOCATIONS),
+    "sapere": ("", "know", "the", {"ora", "strada", "lingua"}),
+    "studiare": ("", "study", "the", {"lingua", "mappa", "libro"}),
+}
+_CONTEXTUAL_NOUNS = {("sapere", "ora"): "time", ("sapere", "strada"): "way"}
+
+
+def conjugation_complements(verb_id: str, words: Sequence[VocabularyItem]) -> list[ConjugationComplement]:
+    if verb_id in _MODAL_TRANSLATIONS:
+        verb, prefix = _MODAL_TRANSLATIONS[verb_id]
+        return [
+            ConjugationComplement(word.french, verb, prefix + word.english.removeprefix("to "))
+            for word in words if word.id in _INFINITIVE_COMPLEMENTS
+        ]
+    if verb_id == "fare":
+        return [
+            ConjugationComplement(
+                word.french if word.id in _MEALS else _definite_noun(word),
+                *_FARE_TRANSLATIONS[word.id],
+            )
+            for word in words if word.id in _FARE_TRANSLATIONS
+        ]
+    if verb_id not in _NOUN_COMPLEMENTS:
+        return []
+    preposition, verb, english_prefix, allowed_ids = _NOUN_COMPLEMENTS[verb_id]
+    return [
+        ConjugationComplement(
+            _definite_noun(word, preposition),
+            verb,
+            f"{english_prefix} {_CONTEXTUAL_NOUNS.get((verb_id, word.id), word.english)}",
+        )
+        for word in words
+        if word.part_of_speech == "noun" and (allowed_ids is None or word.id in allowed_ids)
+    ]
 
 
 TemplateBuilder = Callable[[str | None], Sentence]

@@ -8,7 +8,8 @@ import pytest
 
 from lang_practice.models import AttemptEvent
 from lang_practice.planner import (
-    PlannerItem, SessionState, catalog_for_language, load_planner_inputs, recommend_next,
+    RELEARN_GAP, RELEARN_MAX_RETURNS, PlannerItem, SessionState, catalog_for_language,
+    load_planner_inputs, recommend_next,
 )
 from lang_practice.review_db import ReviewDB, ReviewItem
 
@@ -65,11 +66,16 @@ def test_miss_repairs_in_authored_sentence_without_immediate_repeat() -> None:
     assert repair.repair_target == first.key
     assert repair.support_level == "Supported"
     state.record_result(repair, _event(state, repair, number=2))
+    # The missed word itself returns for a final from-memory check.
+    recheck = _recommend(catalog, [], state)
+    assert (recheck.source, recheck.key) == ("relearn", first.key)
+    state.record_result(recheck, _event(state, recheck, number=3))
     assert _recommend(catalog, [], state).source == "empty"
     recap = state.recap()
-    assert recap.first_try_successes == 1
-    assert recap.first_try_attempts == 2
+    assert recap.first_try_successes == 2
+    assert recap.first_try_attempts == 3
     assert recap.targets_to_revisit == (first.key,)
+    assert recap.recovered == (first.key,)
 
 
 def test_new_load_is_bounded_but_learner_can_choose_focused_mode() -> None:
@@ -160,3 +166,122 @@ def test_one_day_success_does_not_create_lasting_sentence_readiness() -> None:
             assert not db.due_items(language="french", now=NOW + timedelta(days=4))
         finally:
             db.close()
+
+
+def _words(*words: str) -> tuple[PlannerItem, ...]:
+    return tuple(
+        PlannerItem("french", "flashcard", "vocabulary", "target_to_english", word, word)
+        for word in words
+    )
+
+
+def _answer(state, recommendation, number, *, outcome="correct", first_correct=True, support=frozenset()):
+    state.record_result(recommendation, _event(state, recommendation, outcome=outcome,
+                                               first_correct=first_correct, support=support,
+                                               number=number))
+
+
+def test_missed_item_returns_as_same_prompt_after_gap() -> None:
+    catalog = _words("bonjour", "merci", "pain", "chat", "chien")
+    state = SessionState("s", "french", new_item_limit=5)
+    first = _recommend(catalog, [], state)
+    _answer(state, first, 1, outcome="incorrect", first_correct=False)
+
+    between = []
+    for number in range(2, 2 + RELEARN_GAP):
+        recommendation = _recommend(catalog, [], state)
+        assert recommendation.source == "new"
+        between.append(recommendation.key)
+        _answer(state, recommendation, number)
+    assert first.key not in between
+
+    retry = _recommend(catalog, [], state)
+    assert (retry.source, retry.key) == ("relearn", first.key)
+    assert "from memory" in retry.reason
+    _answer(state, retry, 10)
+    assert state.pending_relearn == ()
+    assert state.recap().recovered == (first.key,)
+
+
+def test_reveal_and_hint_requeue_but_a_plain_skip_does_not() -> None:
+    state = SessionState("s", "french")
+    catalog = _words("bonjour", "merci", "pain")
+    revealed = _recommend(catalog, [], state)
+    _answer(state, revealed, 1, outcome="skipped", first_correct=None, support=frozenset({"reveal"}))
+    hinted = _recommend(catalog, [], state)
+    _answer(state, hinted, 2, support=frozenset({"hint"}))
+    skipped = _recommend(catalog, [], state)
+    _answer(state, skipped, 3, outcome="skipped", first_correct=None)
+    assert set(state.pending_relearn) == {revealed.key, hinted.key}
+
+
+def test_a_helped_or_wrong_return_requeues_until_the_cap() -> None:
+    catalog = _words("bonjour", *(f"filler{n}" for n in range(20)))
+    state = SessionState("s", "french", goal=40, new_item_limit=20)
+    target = _recommend(catalog, [], state)
+    _answer(state, target, 0, outcome="incorrect", first_correct=False)
+    returns = 0
+    for number in range(1, 30):
+        recommendation = _recommend(catalog, [], state)
+        if recommendation.source == "empty":
+            break
+        if recommendation.key == target.key:
+            assert recommendation.source == "relearn"
+            returns += 1
+            _answer(state, recommendation, number, outcome="incorrect", first_correct=False)
+        else:
+            _answer(state, recommendation, number)
+    assert returns == RELEARN_MAX_RETURNS
+    assert target.key not in state.pending_relearn
+    assert state.recap().recovered == ()
+    assert target.key in state.recap().targets_to_revisit
+
+
+def test_goal_reached_triggers_final_check_but_ending_early_does_not() -> None:
+    catalog = _words("bonjour", "merci", "pain")
+    state = SessionState("s", "french", goal=2)
+    missed = _recommend(catalog, [], state)
+    _answer(state, missed, 1, outcome="incorrect", first_correct=False)
+    _answer(state, _recommend(catalog, [], state), 2)
+    final = _recommend(catalog, [], state)
+    assert (final.source, final.key) == ("relearn", missed.key)
+    assert "Final check" in final.reason
+    _answer(state, final, 3)
+    assert _recommend(catalog, [], state).source == "empty"
+
+    ended = SessionState("t", "french", goal=2)
+    missed = _recommend(catalog, [], ended)
+    _answer(ended, missed, 1, outcome="incorrect", first_correct=False)
+    ended.end_early()
+    assert _recommend(catalog, [], ended).source == "empty"
+
+
+def test_final_check_never_repeats_the_item_just_answered() -> None:
+    catalog = _words("bonjour")
+    state = SessionState("s", "french")
+    only = _recommend(catalog, [], state)
+    _answer(state, only, 1, outcome="skipped", first_correct=None, support=frozenset({"reveal"}))
+    assert state.pending_relearn == (only.key,)
+    assert _recommend(catalog, [], state).source == "empty"
+
+
+def test_relearned_sentence_starts_without_scaffold_unless_learner_chose_support() -> None:
+    catalog = (PlannerItem("italian", "sentence", "sentence_translation", "target_to_english",
+                           "food_pane", "Mangio il pane."),
+               *(PlannerItem("italian", "flashcard", "vocabulary", "target_to_english", w, w)
+                 for w in ("ciao", "grazie", "casa", "gatto")))
+    for override, expected in ((None, "Independent"), ("Supported", "Supported")):
+        state = SessionState("s", "italian", new_item_limit=6)
+        state.adjust_support(override)
+        # Answer new words until the sentence is offered, miss it, then
+        # continue until it returns for relearning.
+        sentence = _recommend(catalog, [], state)
+        while sentence.skill != "sentence_translation":
+            _answer(state, sentence, state.completed + 1)
+            sentence = _recommend(catalog, [], state)
+        _answer(state, sentence, 100, outcome="incorrect", first_correct=False)
+        retry = _recommend(catalog, [], state)
+        while retry.source != "relearn":
+            _answer(state, retry, state.completed + 200)
+            retry = _recommend(catalog, [], state)
+        assert (retry.key, retry.support_level) == (sentence.key, expected)

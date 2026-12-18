@@ -55,3 +55,13 @@ class ConjugationLessonTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_french_subject_elision_and_italian_subject_spacing():
+    from lang_practice.exercises import ConjugationExercise
+    french = next(p for p in FRENCH.present_tense if p.infinitive == "avoir")
+    exercise = ConjugationExercise(current_pattern=french)
+    assert french.full_answer(0, "je") == "j'ai"
+    assert exercise.check_answer("j’ai")
+    italian = next(p for p in ITALIAN.present_tense if p.infinitive == "avere")
+    assert italian.full_answer(0, "io") == "io ho"

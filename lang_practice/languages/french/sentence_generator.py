@@ -5,7 +5,7 @@ from __future__ import annotations
 from random import choice
 from typing import Callable, Sequence
 
-from ...models import Sentence, random_sentence_id
+from ...models import ConjugationComplement, Sentence, VocabularyItem, random_sentence_id
 from .data import LANGUAGE_KEY
 
 VOWEL_STARTS = (
@@ -55,6 +55,15 @@ def _indefinite_article_fr(gender: str | None) -> str:
     return "une" if gender == "f" else "un"
 
 
+def _definite_noun(noun: VocabularyItem, preposition: str = "") -> str:
+    article = _definite_article_fr(noun.gender, noun.french)
+    if preposition.endswith("de"):
+        article = preposition.removesuffix("de") + {"le": "du", "la": "de la", "l'": "de l'"}[article]
+    elif preposition:
+        article = f"{preposition} {article}"
+    return _format_article(article, noun.french)
+
+
 def _english_indef_article(word: str) -> str:
     return "an" if word.lower().startswith(("a", "e", "i", "o", "u")) else "a"
 
@@ -70,8 +79,7 @@ def _choose_noun(category: str | None = None):
 
 def _sentence_je_vois(category: str | None = None) -> Sentence:
     noun = _choose_noun(category)
-    article = _definite_article_fr(noun.gender, noun.french)
-    french = f"Je vois {_format_article(article, noun.french)}."
+    french = f"Je vois {_definite_noun(noun)}."
     english = f"I see the {noun.english}."
     return Sentence(
         random_sentence_id("see"), french, english, ("sentence_practice", "generated"), LANGUAGE_KEY
@@ -128,12 +136,31 @@ def _sentence_food_home(category: str | None = None) -> Sentence:
 
 def _sentence_j_aime(category: str | None = None) -> Sentence:
     noun = _choose_noun(category)
-    article = _definite_article_fr(noun.gender, noun.french)
-    french = f"J'aime {_format_article(article, noun.french)}."
+    french = f"J'aime {_definite_noun(noun)}."
     english = f"I like the {noun.english}."
     return Sentence(
         random_sentence_id("like"), french, english, ("sentence_practice", "generated"), LANGUAGE_KEY
     )
+
+
+_CONJUGATION_TRANSLATIONS = {
+    "parler": ("de", "speak", "about the"),
+    "finir": ("", "finish", "the"),
+    "avoir": ("", "have", "the"),
+    "etre": ("près de", "be", "near the"),
+    "aller": ("vers", "go", "toward the"),
+}
+
+
+def conjugation_complements(verb_id: str, words: Sequence[VocabularyItem]) -> list[ConjugationComplement]:
+    if verb_id not in _CONJUGATION_TRANSLATIONS:
+        return []
+    preposition, verb, english_prefix = _CONJUGATION_TRANSLATIONS[verb_id]
+    return [
+        ConjugationComplement(_definite_noun(word, preposition), verb, f"{english_prefix} {word.english}")
+        for word in words
+        if word.part_of_speech == "noun" and (verb_id != "finir" or word.category == "food")
+    ]
 
 
 TemplateBuilder = Callable[[str | None], Sentence]

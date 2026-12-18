@@ -27,8 +27,16 @@ def _load_last_key() -> str | None:
 
 def _save_last_key(key: str) -> None:
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    payload = {"last_language": key}
-    STATE_PATH.write_text(json.dumps(payload), encoding="utf-8")
+    payload = {}
+    if STATE_PATH.exists():
+        try:
+            loaded = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                payload = loaded
+        except Exception:
+            pass
+    payload["last_language"] = key
+    STATE_PATH.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
 def available_modules() -> Dict[str, LanguageModule]:

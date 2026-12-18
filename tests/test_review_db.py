@@ -11,6 +11,7 @@ from lang_practice.languages.french.data import VOCABULARY as FRENCH_WORDS
 from lang_practice.languages.italian.data import PRESENT_TENSE as ITALIAN_FORMS
 from lang_practice.languages.italian.data import VOCABULARY as ITALIAN_WORDS
 from lang_practice.models import AttemptEvent
+from lang_practice.doctor import database_recovery_message
 from lang_practice.review_db import ReviewDB
 
 
@@ -65,6 +66,30 @@ class ReviewDBTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 2)
             self.assertEqual(conn.execute("SELECT mastery, lapses FROM review_queue WHERE language='french'").fetchone(), (2, 1))
         conn.close()
+
+    def test_startup_failure_preserves_corrupt_database_and_gives_recovery_steps(self) -> None:
+        original = b"not a sqlite database\x00learner-data"
+        self.path.write_bytes(original)
+        with self.assertRaises(sqlite3.DatabaseError) as raised:
+            self._open()
+        self.assertEqual(self.path.read_bytes(), original)
+        message = database_recovery_message(self.path, raised.exception)
+        self.assertIn("not deleted or replaced", message)
+        self.assertIn(str(self.path), message)
+        self.assertIn("-wal", message)
+        self.assertIn("Tools → Doctor", message)
+
+    def test_newer_database_is_rejected_before_persistent_configuration(self) -> None:
+        conn = sqlite3.connect(self.path)
+        with conn:
+            conn.execute(f"PRAGMA user_version={ReviewDB.SCHEMA_VERSION + 1}")
+        conn.close()
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "newer than this app supports") as raised:
+            self._open()
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertFalse(self.path.with_name(self.path.name + "-wal").exists())
+        self.assertIn("Install the app version", database_recovery_message(self.path, raised.exception))
 
     def test_attempts_survive_restart_and_are_isolated_by_language(self) -> None:
         db = self._open()
@@ -156,6 +181,21 @@ class ReviewDBTests(unittest.TestCase):
         with sqlite3.connect(self.path) as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM review_queue").fetchone()[0], 1)
         conn.close()
+
+    def test_due_count_is_not_limited_to_the_display_page(self) -> None:
+        db = self._open()
+        for number in range(105):
+            db.record_attempt(
+                language="french",
+                exercise="Flashcards",
+                prompt=f"word-{number}",
+                correct_answer=f"answer-{number}",
+                user_answer="",
+                correct=False,
+            )
+        self.assertEqual(len(db.due_items(language="french", limit=100)), 100)
+        self.assertEqual(db.due_count(language="french"), 105)
+        self.assertEqual(db.due_count(language="italian"), 0)
 
     def test_authored_ids_are_unique_per_language_and_forms_use_canonical_person(self) -> None:
         for words, forms in ((FRENCH_WORDS, FRENCH_FORMS), (ITALIAN_WORDS, ITALIAN_FORMS)):

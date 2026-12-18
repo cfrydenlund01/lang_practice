@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime
-from random import randrange
+from random import choice, randrange
 from typing import Sequence
 
 
@@ -82,6 +82,20 @@ class ConjugationPattern:
             return pronouns_by_language[self.language]
         return pronouns_by_language["french"]
 
+    def choose_pronoun(self, index: int) -> str:
+        """Choose one written subject, keeping the canonical form unchanged."""
+        return choice(tuple(part.strip() for part in self.pronouns[index].split("/")))
+
+    def full_answer(self, index: int, pronoun: str) -> str:
+        """Join the subject and verb, including French je elision."""
+        answer = self.answers[index]
+        if self.language in (None, "french") and pronoun == "je" and answer[:1].lower() in "aeiouyàâéèêëîïôùûüœh":
+            return f"j'{answer}"
+        return f"{pronoun} {answer}"
+
+    def accepted_form_answers(self, index: int, pronoun: str) -> tuple[str, ...]:
+        return (self.answers[index], self.full_answer(index, pronoun))
+
     @property
     def answers(self) -> Sequence[str]:
         return (self.je, self.tu, self.il, self.nous, self.vous, self.ils)
@@ -90,6 +104,15 @@ class ConjugationPattern:
         if self.language == language:
             return self
         return replace(self, language=language)
+
+
+@dataclass(frozen=True)
+class ConjugationComplement:
+    """Pair a sentence ending with its English verb and ending."""
+
+    target: str
+    english_verb: str
+    english_ending: str
 
 
 @dataclass(frozen=True)

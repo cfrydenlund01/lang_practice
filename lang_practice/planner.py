@@ -14,8 +14,9 @@ from typing import Callable, Mapping, Sequence
 from .data import guided_sentences, present_tense_patterns, vocabulary_items
 from .models import AttemptEvent, ReadinessSnapshot
 from .review_db import ReviewDB, ReviewItem
+from .progress import summarize_attempts
 from .sentence_readiness import (
-    SUPPORT_LEVELS, SessionTargetEvidence, TargetKey,
+    INDEPENDENT, SUPPORT_LEVELS, SessionTargetEvidence, TargetKey,
     recommend_sentence_support, sentence_target_keys,
 )
 
@@ -58,6 +59,15 @@ class PlannerRecommendation:
         return self.skill, self.direction, self.item_id
 
 
+# In-session relearning: a target that was missed, revealed, or answered with
+# help returns as the same prompt after a few other items, so it is retrieved
+# from memory rather than copied from feedback that is still on screen.
+RELEARN_GAP = 3
+# Each target may return this many times per session, so a hard item cannot
+# trap the learner in a loop. It stays in the recap and the durable schedule.
+RELEARN_MAX_RETURNS = 3
+
+
 @dataclass(frozen=True)
 class SessionRecap:
     completed: int
@@ -66,6 +76,8 @@ class SessionRecap:
     helped_attempts: int
     skipped: int
     targets_to_revisit: tuple[TargetKey, ...]
+    # Targets missed earlier in the session, then recalled unaided on a return.
+    recovered: tuple[TargetKey, ...] = ()
 
 
 @dataclass
@@ -89,6 +101,10 @@ class SessionState:
     last_key: TargetKey | None = None
     events: list[AttemptEvent] = field(default_factory=list)
     skipped_count: int = 0
+    # Target -> value of ``completed`` at which it may return for relearning.
+    relearn_due: dict[TargetKey, int] = field(default_factory=dict)
+    relearn_returns: dict[TargetKey, int] = field(default_factory=dict)
+    recovered: dict[TargetKey, None] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.session_id or not self.language:
@@ -139,11 +155,17 @@ class SessionState:
         target = trouble_target or recommendation.repair_target or recommendation.key
         if recommendation.source == "repair" and recommendation.repair_target:
             self.repair_attempted.add(recommendation.repair_target)
+        if recommendation.source == "relearn" and recommendation.key:
+            self.relearn_returns[recommendation.key] = self.relearn_returns.get(recommendation.key, 0) + 1
 
         if event is None:
             self.skipped_count += 1
+            if recommendation.key:
+                self.relearn_due.pop(recommendation.key, None)
         else:
             self.events.append(event)
+            if recommendation.key:
+                self._schedule_relearn(recommendation, event)
             if target:
                 miss = event.outcome != "correct" or event.first_try_correct is False
                 helped = bool(event.support_used)
@@ -156,15 +178,38 @@ class SessionState:
                 elif target in self.recent_trouble and event.first_try_correct is True:
                     del self.recent_trouble[target]
 
+    def _schedule_relearn(self, recommendation: PlannerRecommendation, event: AttemptEvent) -> None:
+        key = recommendation.key
+        assert key is not None
+        unaided = (event.outcome == "correct" and event.first_try_correct is True
+                   and not event.support_used)
+        # A plain Skip with no answer and no help is the learner's choice to
+        # move on; bringing it back would override that choice.
+        chose_to_skip = (event.outcome == "skipped" and not event.support_used
+                         and event.first_try_correct is None)
+        if unaided:
+            if recommendation.source == "relearn":
+                self.recovered[key] = None
+            self.relearn_due.pop(key, None)
+        elif chose_to_skip or self.relearn_returns.get(key, 0) >= RELEARN_MAX_RETURNS:
+            self.relearn_due.pop(key, None)
+        else:
+            self.relearn_due[key] = self.completed + RELEARN_GAP
+
+    @property
+    def pending_relearn(self) -> tuple[TargetKey, ...]:
+        return tuple(self.relearn_due)
+
     def recap(self) -> SessionRecap:
-        first = [event for event in self.events if event.first_try_correct is not None]
+        summary = summarize_attempts(self.events)
         return SessionRecap(
             completed=self.completed,
-            first_try_successes=sum(event.first_try_correct is True and not event.support_used for event in first),
-            first_try_attempts=len(first),
-            helped_attempts=sum(bool(event.support_used) for event in self.events),
-            skipped=self.skipped_count + sum(event.outcome == "skipped" for event in self.events),
+            first_try_successes=summary.successes,
+            first_try_attempts=summary.attempts,
+            helped_attempts=summary.helped_attempts,
+            skipped=self.skipped_count + summary.skipped,
             targets_to_revisit=tuple(self.trouble_seen),
+            recovered=tuple(self.recovered),
         )
 
 
@@ -223,16 +268,18 @@ def recommend_next(
     now: datetime,
     choose: Callable[[Sequence[PlannerItem]], PlannerItem] | None = None,
 ) -> PlannerRecommendation:
-    """Choose due work, a targeted repair, or bounded new material.
+    """Choose relearning, due work, a targeted repair, or bounded new material.
 
     Due rows have priority at session start. After a miss, a different
-    sentence or direction may repair the target; a consumed due row cannot
-    immediately loop back through the same session.
+    sentence or direction may repair the target, and the missed prompt itself
+    returns after ``RELEARN_GAP`` other items. A consumed due row cannot
+    immediately loop back through the same session. Before the session ends,
+    any target still awaiting relearning gets a final check.
     """
 
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("Planner clock must be timezone-aware")
-    if state.ended or state.completed >= state.goal:
+    if state.ended:
         return _empty(state, "Your session is complete. You can stop or choose a focused mode.")
     if any(item.language != state.language for item in catalog):
         raise ValueError("Planner catalog contains another language")
@@ -240,6 +287,17 @@ def recommend_next(
         raise ValueError("Due work contains another language")
     choose = choose or Random(0).choice
     catalog_by_key = {item.key: item for item in catalog}
+
+    if state.completed >= state.goal:
+        return _final_check_or_empty(
+            catalog_by_key, state, snapshots,
+            "Your session is complete. You can stop or choose a focused mode.",
+        )
+
+    relearn = _relearn_candidate(catalog_by_key, state, ignore_gap=False)
+    if relearn:
+        return _recommend(relearn, state, snapshots, "relearn",
+                          "Try this again from memory: it was missed or needed help a few items ago.")
 
     if state.completed:
         repair = _repair_candidate(catalog, state, choose)
@@ -269,13 +327,19 @@ def recommend_next(
                                          "due", state.language, row.id)
 
     if state.focused_exercise_id is None and len(state.new_concepts) >= state.new_item_limit:
-        return _empty(state, "Today's new-item limit is reached. You can review a focused mode or stop.")
+        return _final_check_or_empty(
+            catalog_by_key, state, snapshots,
+            "Today's new-item limit is reached. You can review a focused mode or stop.",
+        )
     new = [item for item in catalog if _allowed(item, state)
            and item.key not in state.presented and item.key != state.last_key
            and item.concept not in state.new_concepts
            and (item.key not in snapshots or snapshots[item.key].last_attempt_at is None)]
     if not new:
-        return _empty(state, "There is no due or new work in this session. Choose a focused mode or finish.")
+        return _final_check_or_empty(
+            catalog_by_key, state, snapshots,
+            "There is no due or new work in this session. Choose a focused mode or finish.",
+        )
 
     # Pacing makes room for vocabulary, forms, and a validated sentence without
     # allowing the larger vocabulary catalog to crowd out the other skills.
@@ -290,6 +354,35 @@ def recommend_next(
 
 def _allowed(item: PlannerItem, state: SessionState) -> bool:
     return state.focused_exercise_id in (None, item.exercise_id)
+
+
+def _relearn_candidate(
+    catalog_by_key: Mapping[TargetKey, PlannerItem], state: SessionState, *, ignore_gap: bool,
+) -> PlannerItem | None:
+    """Return the longest-waiting target whose relearning gap has passed.
+
+    The item just answered is never repeated back-to-back, even at the end of
+    a session: its answer is still on screen, so the retry would be copying.
+    """
+
+    ready = [
+        (eligible_at, key) for key, eligible_at in state.relearn_due.items()
+        if key != state.last_key and key in catalog_by_key
+        and _allowed(catalog_by_key[key], state)
+        and (ignore_gap or state.completed >= eligible_at)
+    ]
+    return catalog_by_key[min(ready)[1]] if ready else None
+
+
+def _final_check_or_empty(
+    catalog_by_key: Mapping[TargetKey, PlannerItem], state: SessionState,
+    snapshots: Mapping[TargetKey, ReadinessSnapshot], reason: str,
+) -> PlannerRecommendation:
+    item = _relearn_candidate(catalog_by_key, state, ignore_gap=True)
+    if item is None:
+        return _empty(state, reason)
+    return _recommend(item, state, snapshots, "relearn",
+                      "Final check before you finish: recall this once more from memory.")
 
 
 def _repair_candidate(
@@ -331,8 +424,11 @@ def _recommend(
     support = None
     if item.skill == "sentence_translation":
         sentence = next(sentence for sentence in guided_sentences(state.language) if sentence.id == item.item_id)
+        # A relearning return tests recall, so it starts without a scaffold
+        # (Hint stays available) unless the learner chose a support level.
+        override = state.support_override or (INDEPENDENT if source == "relearn" else None)
         support = recommend_sentence_support(
-            sentence, snapshots, state.recent_trouble, state.support_override
+            sentence, snapshots, state.recent_trouble, override
         ).presentation_level
     return PlannerRecommendation(item.exercise_id, item.skill, item.direction, item.item_id,
                                  support, reason, source, state.language, queue_id, repair_target)

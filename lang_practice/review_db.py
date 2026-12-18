@@ -58,17 +58,20 @@ class ReviewDB:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path)
         try:
+            # Reject databases created by a newer app before changing persistent
+            # SQLite settings. The caller can then offer recovery guidance while
+            # leaving the learner's file in place.
+            version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > self.SCHEMA_VERSION:
+                raise RuntimeError(f"Review database schema {version} is newer than this app supports")
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._ensure_schema()
+            self._ensure_schema(version)
         except Exception:
             self._conn.close()
             raise
 
-    def _ensure_schema(self) -> None:
-        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-        if version > self.SCHEMA_VERSION:
-            raise RuntimeError(f"Review database schema {version} is newer than this app supports")
+    def _ensure_schema(self, version: int) -> None:
         # sqlite3's context manager does not begin a transaction for DDL.
         # Begin explicitly so an interrupted migration cannot leave a partial schema.
         self._conn.execute("BEGIN IMMEDIATE")
@@ -341,6 +344,17 @@ class ReviewDB:
             }),
         )
 
+    def practiced_vocabulary_ids(self, *, language: str) -> set[str]:
+        """Return IDs from vocabulary attempts and card ratings in either direction."""
+        rows = self._conn.execute(
+            """
+            SELECT DISTINCT item_id FROM attempt_events
+            WHERE language=? AND skill IN ('vocabulary', 'card_recall')
+            """,
+            (language,),
+        )
+        return {item_id for (item_id,) in rows}
+
     def due_items(self, *, language: str, limit: int = 20, now: datetime | None = None) -> list[ReviewItem]:
         rows = self._conn.execute(
             """
@@ -353,6 +367,15 @@ class ReviewDB:
             (language, _timestamp(now or _utc_now()), limit),
         ).fetchall()
         return [ReviewItem(*(int(value) if index in {0, 5, 6} else str(value) for index, value in enumerate(row))) for row in rows]
+
+    def due_count(self, *, language: str, now: datetime | None = None) -> int:
+        """Return the complete due count for Home without a display-page cap."""
+
+        row = self._conn.execute(
+            "SELECT COUNT(*) FROM review_queue WHERE language=? AND due_at<=?;",
+            (language, _timestamp(now or _utc_now())),
+        ).fetchone()
+        return int(row[0])
 
     def close(self) -> None:
         self._conn.close()
