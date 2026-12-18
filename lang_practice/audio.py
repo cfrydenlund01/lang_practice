@@ -13,6 +13,10 @@ except ImportError:  # pragma: no cover - optional dependency
 LOGGER = logging.getLogger(__name__)
 
 
+def playback_available() -> bool:
+    return playsound is not None
+
+
 def play_audio(path: Path) -> bool:
     """Play an audio file using the playsound package."""
 

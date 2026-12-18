@@ -6,7 +6,7 @@ from ..base import LanguageModule
 from .conjugation import explain_conjugation
 from .data import ACCENTED_CHARACTERS, LANGUAGE_KEY, PRESENT_TENSE, SENTENCES, VOCABULARY
 from .pronunciation import explain_pronunciation, to_ipa, to_phonetic
-from .sentence_generator import generate_sentence
+from .sentence_generator import conjugation_complements, generate_sentence
 
 MODULE = LanguageModule(
     key=LANGUAGE_KEY,
@@ -21,6 +21,7 @@ MODULE = LanguageModule(
     to_ipa=to_ipa,
     to_phonetic=to_phonetic,
     generate_sentence=generate_sentence,
+    conjugation_complements=conjugation_complements,
 )
 
 __all__ = ["MODULE"]

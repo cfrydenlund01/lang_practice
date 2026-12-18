@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
-from ..models import ConjugationPattern, Sentence, VocabularyItem
+from ..models import ConjugationComplement, ConjugationPattern, Sentence, VocabularyItem
 
 
 SentenceGenerator = Callable[[str | None], Sentence]
@@ -27,3 +27,4 @@ class LanguageModule:
     to_ipa: Callable[[str], str]
     to_phonetic: Callable[[str], str]
     generate_sentence: SentenceGenerator
+    conjugation_complements: Callable[[str, Sequence[VocabularyItem]], list[ConjugationComplement]]
